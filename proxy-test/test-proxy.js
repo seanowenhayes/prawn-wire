@@ -4,7 +4,7 @@ const fs = require('fs');
 
 async function main() {
   const PROXY_PORT = 3003;
-  const CA_CERT_PATH = path.join(__dirname, '..', 'dev-proxy-ca.pem');
+  const CA_CERT_PATH = path.join(require('os').homedir(), '.prawn-wire', 'ca.pem');
   
   console.log('CA cert exists:', fs.existsSync(CA_CERT_PATH));
 

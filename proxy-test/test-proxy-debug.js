@@ -5,11 +5,11 @@ const { execSync } = require('child_process');
 
 async function main() {
   const PROXY_PORT = 3003;
-  const CA_CERT_PATH = path.join(__dirname, '..', 'dev-proxy-ca.pem');
+  const CA_CERT_PATH = path.join(require('os').homedir(), '.prawn-wire', 'ca.pem');
 
   const tempProfile = fs.mkdtempSync(path.join(require('os').tmpdir(), 'devproxy-firefox-'));
   fs.writeFileSync(path.join(tempProfile, 'prefs.js'), 'user_pref("network.proxy.type", 0);\n');
-  execSync(`certutil -A -n "dev-proxy-mitm-ca" -t "CT,C,C" -i "${CA_CERT_PATH}" -d "sql:${tempProfile}"`, { stdio: 'inherit' });
+  execSync(`certutil -A -n "prawn-wire CA" -t "CT,C,C" -i "${CA_CERT_PATH}" -d "sql:${tempProfile}"`, { stdio: 'inherit' });
 
   console.log('\n=== Launching Firefox with proxy ===\n');
 

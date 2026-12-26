@@ -2,7 +2,7 @@
 
 use futures_util::{SinkExt, StreamExt};
 use prawn_wire::cdp_server::{self, TARGET_ID};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
@@ -18,9 +18,7 @@ async fn http_get_path(port: u16, path: &str) -> String {
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-    );
+    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).await.unwrap();
     let mut buf = Vec::new();
     tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut buf)
@@ -50,7 +48,12 @@ async fn json_and_version_endpoints() {
     let ver_raw = http_get_path(port, "/json/version").await;
     let ver: Value = serde_json::from_str(json_body_after_headers(&ver_raw)).unwrap();
     assert_eq!(ver["Protocol-Version"], "1.3");
-    assert!(ver["webSocketDebuggerUrl"].as_str().unwrap().contains("ws://"));
+    assert!(
+        ver["webSocketDebuggerUrl"]
+            .as_str()
+            .unwrap()
+            .contains("ws://")
+    );
 
     handle.abort();
 }

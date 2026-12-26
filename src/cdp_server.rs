@@ -33,18 +33,7 @@ struct Shared {
     port: u16,
 }
 
-/// Bind to `port` and serve. Called by the binary at startup.
-pub async fn start(port: u16, cdp_tx: broadcast::Sender<String>) {
-    let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tracing::info!(
-        "CDP server on {addr} — open chrome://inspect, click Configure, add localhost:{port}"
-    );
-    serve(listener, cdp_tx).await;
-}
-
-/// Serve on an already-bound listener. Used directly by integration tests so
-/// they can bind on port 0 and learn the actual port before connecting.
+/// Serve on an already-bound listener.
 pub async fn serve(listener: TcpListener, cdp_tx: broadcast::Sender<String>) {
     let port = listener.local_addr().unwrap().port();
     let state = Shared { tx: cdp_tx, port };

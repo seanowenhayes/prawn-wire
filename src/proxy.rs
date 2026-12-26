@@ -1,38 +1,33 @@
-//! Run with
+//! The proxy listener.
 //!
-//! ```not_rust
-//! $ cargo run -p example-http-proxy
-//! ```
-//!
-//! In another terminal:
-//!
-//! ```not_rust
-//! $ curl -v -x "127.0.0.1:3000" https://tokio.rs
-//! ```
-//!
-//! Example is based on <https://github.com/hyperium/hyper/blob/master/examples/http_proxy.rs>
+//! - Plain HTTP requests are forwarded and reported.
+//! - `CONNECT` tunnels are passed through unread, or decrypted when interception is on.
+//! - TLS sent straight to the proxy is decrypted, and needs interception to be on.
 
-use axum::{
-    Router,
-    body::Body,
-    extract::Request,
-    http::{Method, StatusCode},
-    response::{IntoResponse, Response},
-    routing::get,
+use std::{collections::HashMap, convert::Infallible, net::SocketAddr, sync::Arc};
+
+use http_body_util::{BodyExt, Empty};
+use hyper::{
+    Method, Request, Response, StatusCode,
+    body::Incoming,
+    http::uri::{Authority, Scheme},
+    server::conn::http1,
+    service::service_fn,
+    upgrade::Upgraded,
+};
+use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Serialize};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
 };
 
-use hyper::body::Incoming;
-use hyper::server::conn::http1;
-use hyper::upgrade::Upgraded;
-use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, net::SocketAddr};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
-use tokio::io::AsyncReadExt;
-use tower::Service;
-use tower::ServiceExt;
-
-use hyper_util::rt::TokioIo;
+use crate::{
+    BoxError,
+    ca::CertificateAuthority,
+    forward::{Forwarder, ResponseBody, text_response},
+    mitm,
+};
 
 /// Events emitted by the proxy server.  The caller passes a sender so these can
 /// be received asynchronously.
@@ -68,253 +63,173 @@ pub enum ProxyEvent {
         status: u16,
         status_text: String,
         headers: HashMap<String, String>,
+    },
+    /// The response body has been passed on in full.
+    MitmFinished {
+        id: String,
         body_size: u64,
+    },
+    RequestFailed {
+        id: String,
+        error: String,
     },
 }
 
-pub async fn main(event_tx: mpsc::Sender<ProxyEvent>) {
-    let port: u16 = std::env::var("PROXY_SERVER_PORT")
-        .unwrap_or_else(|_| "3003".to_string())
-        .parse()
-        .expect("Failed to parse proxy PORT");
-
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    serve_listener(addr, event_tx).await
+#[derive(Clone)]
+pub struct Proxy {
+    events: mpsc::Sender<ProxyEvent>,
+    forwarder: Forwarder,
+    ca: Option<Arc<CertificateAuthority>>,
 }
 
-/// HTTP proxy listener: `CONNECT` tunnels and plain HTTP hits the inner router (`GET /` → hello).
-///
-/// Use [`SocketAddr`] with port `0` to bind an ephemeral port (integration tests). This function
-/// never returns.
-pub async fn serve_listener(addr: SocketAddr, event_tx: mpsc::Sender<ProxyEvent>) -> ! {
-    println!("Starting proxy...");
-    tracing::debug!("listening on {}", addr);
-    let listener = TcpListener::bind(addr).await.unwrap();
-    serve_on_listener(listener, event_tx).await
-}
-
-/// Like [`serve_listener`] but binds an already-created listener.
-/// Useful for integration tests so the test can bind on port `0` and learn
-/// the selected port without racing on events.
-pub async fn serve_on_listener(listener: TcpListener, event_tx: mpsc::Sender<ProxyEvent>) -> ! {
-    let bound = listener.local_addr().expect("bound socket has address");
-    // notify caller that we've started listening (include actual port)
-    let _ = event_tx.send(ProxyEvent::Started(bound)).await;
-    loop {
-        let (stream, peer) = listener.accept().await.unwrap();
-        tracing::info!("TCP connection from {}", peer);
-        let tx = event_tx.clone();
-        // report accepted connection
-        let _ = tx.send(ProxyEvent::ConnectionAccepted(peer)).await;
-        tokio::task::spawn(async move {
-            if let Err(err) = handle_connection(stream, &peer, tx).await {
-                tracing::error!("Connection error from {}: {:?}", peer, err);
-            }
-        });
-    }
-}
-
-async fn handle_connection(
-    mut stream: TcpStream,
-    peer: &SocketAddr,
-    event_tx: mpsc::Sender<ProxyEvent>,
-) -> Result<(), String> {
-    // Read first bytes to detect TLS vs HTTP
-    let mut probe = [0u8; 3];
-    let n = stream
-        .peek(&mut probe)
-        .await
-        .map_err(|e| format!("peek: {e}"))?;
-
-    // TLS ClientHello starts with 0x16 0x03
-    if n >= 3 && probe[0] == 0x16 && probe[1] == 0x03 {
-        // Read the full TLS record
-        let mut header = [0u8; 5];
-        stream
-            .read_exact(&mut header)
-            .await
-            .map_err(|e| format!("read tls header: {e}"))?;
-        let record_len = ((header[3] as usize) << 8) | (header[4] as usize);
-        let mut record = vec![0u8; 5 + record_len];
-        record[..5].copy_from_slice(&header);
-        stream
-            .read_exact(&mut record[5..])
-            .await
-            .map_err(|e| format!("read tls record: {e}"))?;
-
-        // Use rustls Acceptor to parse ClientHello
-        let mut acceptor = rustls::server::Acceptor::default();
-        acceptor
-            .read_tls(&mut std::io::Cursor::new(&record))
-            .map_err(|e| format!("read tls: {e}"))?;
-        let accepted = acceptor
-            .accept()
-            .map_err(|e| format!("accept: {e:?}"))?
-            .ok_or("no client hello")?;
-        let client_hello = accepted.client_hello();
-        let host: String = match client_hello.server_name() {
-            Some(name) => name.to_string(),
-            None => {
-                tracing::debug!("TLS connection from {} without SNI - dropping", peer);
-                return Ok(());
-            }
-        };
-
-        tracing::info!("TLS connection from {} -> SNI: {}", peer, host);
-
-        if is_mitm_mode() {
-            mitm_tunnel_from_tls(stream, host, record, &event_tx).await?;
-        } else {
-            return Err("Raw TLS connections require MITM_MODE=true".into());
+impl Proxy {
+    /// A proxy that passes HTTPS through without reading it.
+    pub fn new(events: mpsc::Sender<ProxyEvent>) -> Self {
+        Self {
+            forwarder: Forwarder::new(events.clone()),
+            events,
+            ca: None,
         }
-        return Ok(());
     }
 
-    // Normal HTTP - let hyper parse it
-    let router_svc = Router::new().route("/", get(|| async { "Hello, World!" }));
-    let event_tx_clone = event_tx.clone();
-    let tower_service = tower::service_fn(move |req: Request<_>| {
-        let router_svc = router_svc.clone();
-        let tx = event_tx_clone.clone();
-        let req = req.map(Body::new);
-        async move {
-            if req.method() == Method::CONNECT {
-                proxy(req, tx.clone()).await
-            } else {
-                router_svc.oneshot(req).await.map_err(|err| match err {})
-            }
-        }
-    });
+    /// Decrypt HTTPS, using certificates signed by `ca`.
+    pub fn intercepting(mut self, ca: CertificateAuthority) -> Self {
+        self.ca = Some(Arc::new(ca));
+        self
+    }
 
-    let hyper_service = hyper::service::service_fn(move |request: Request<Incoming>| {
-        tower_service.clone().call(request)
-    });
+    /// Replace how requests reach real servers, for example to trust a private CA.
+    pub fn forwarding_with(mut self, forwarder: Forwarder) -> Self {
+        self.forwarder = forwarder;
+        self
+    }
 
-    let io = TokioIo::new(stream);
-    http1::Builder::new()
-        .preserve_header_case(true)
-        .title_case_headers(true)
-        .serve_connection(io, hyper_service)
-        .with_upgrades()
-        .await
-        .map_err(|e| format!("http: {e}"))?;
-    Ok(())
-}
-
-async fn mitm_tunnel_from_tls(
-    stream: TcpStream,
-    host: String,
-    client_hello: Vec<u8>,
-    event_tx: &mpsc::Sender<ProxyEvent>,
-) -> Result<(), String> {
-    let id = next_mitm_id();
-    crate::mitm::mitm_handler_from_buffered(stream, client_hello, &host, &id, event_tx.clone()).await
-}
-
-fn is_mitm_mode() -> bool {
-    std::env::var("MITM_MODE")
-        .map(|v| v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-}
-
-async fn proxy(req: Request, event_tx: mpsc::Sender<ProxyEvent>) -> Result<Response, hyper::Error> {
-    tracing::trace!(?req);
-    let method = req.method().to_string();
-    let uri = req.uri().to_string();
-    let headers = req.headers().clone();
-    let _ = event_tx
-        .send(ProxyEvent::RequestReceived {
-            method,
-            uri,
-            headers: headers
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
-                .collect(),
-        })
-        .await;
-    if let Some(host_addr) = req.uri().authority().map(|auth| auth.to_string()) {
-        let tx = event_tx.clone();
-        tokio::task::spawn(async move {
-            match hyper::upgrade::on(req).await {
-                Ok(upgraded) => {
-                    if is_mitm_mode() {
-                        if let Err(e) = mitm_tunnel(upgraded, host_addr.clone(), tx.clone()).await {
-                            let _ = tx.send(ProxyEvent::ConnectionError(e.to_string())).await;
-                            tracing::warn!("mitm error: {}", e);
-                        };
-                    } else {
-                        if let Err(e) = tunnel(upgraded, host_addr.clone(), tx.clone()).await {
-                            let _ = tx.send(ProxyEvent::ConnectionError(e.to_string())).await;
-                            tracing::warn!("server io error: {}", e);
-                        };
-                    }
-                }
+    /// Accept connections until the task is dropped.
+    pub async fn serve(self, listener: TcpListener) -> std::io::Result<()> {
+        self.emit(ProxyEvent::Started(listener.local_addr()?)).await;
+        loop {
+            let (stream, peer) = match listener.accept().await {
+                Ok(accepted) => accepted,
                 Err(e) => {
-                    let _ = tx.send(ProxyEvent::ConnectionError(e.to_string())).await;
-                    tracing::warn!("upgrade error: {}", e)
+                    // Usually a passing condition, such as too many open files.
+                    tracing::warn!("accept: {e}");
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    continue;
                 }
+            };
+            let proxy = self.clone();
+            tokio::spawn(async move {
+                proxy.emit(ProxyEvent::ConnectionAccepted(peer)).await;
+                if let Err(e) = proxy.clone().handle_connection(stream).await {
+                    proxy.report_error(&format!("{peer}"), e).await;
+                }
+            });
+        }
+    }
+
+    async fn handle_connection(self, stream: TcpStream) -> Result<(), BoxError> {
+        // A TLS connection opens with a handshake record: 0x16, then major version 0x03.
+        let mut probe = [0u8; 2];
+        if stream.peek(&mut probe).await? == 2 && probe == [0x16, 0x03] {
+            let ca = self
+                .ca
+                .ok_or("direct TLS connections need MITM_MODE=true")?;
+            return mitm::intercept_direct(stream, &ca, self.forwarder).await;
+        }
+
+        let service = service_fn(move |request| {
+            let proxy = self.clone();
+            async move { Ok::<_, Infallible>(proxy.handle_request(request).await) }
+        });
+        http1::Builder::new()
+            .preserve_header_case(true)
+            .serve_connection(TokioIo::new(stream), service)
+            .with_upgrades()
+            .await?;
+        Ok(())
+    }
+
+    async fn handle_request(&self, request: Request<Incoming>) -> Response<ResponseBody> {
+        let authority = request.uri().authority().cloned();
+        match authority {
+            Some(authority) if request.method() == Method::CONNECT => {
+                self.connect(request, authority).await
+            }
+            Some(authority) => {
+                let scheme = request.uri().scheme().cloned().unwrap_or(Scheme::HTTP);
+                self.forwarder.forward(request, scheme, authority).await
+            }
+            // Not a proxy request: someone opened the proxy's own address.
+            None => text_response(StatusCode::OK, "Hello, World!"),
+        }
+    }
+
+    async fn connect(
+        &self,
+        request: Request<Incoming>,
+        authority: Authority,
+    ) -> Response<ResponseBody> {
+        // When intercepting, the requests inside the tunnel are reported instead.
+        if self.ca.is_none() {
+            self.emit(ProxyEvent::RequestReceived {
+                method: request.method().to_string(),
+                uri: request.uri().to_string(),
+                headers: request
+                    .headers()
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
+                    .collect(),
+            })
+            .await;
+        }
+
+        let proxy = self.clone();
+        tokio::spawn(async move {
+            let target = authority.to_string();
+            if let Err(e) = proxy.run_tunnel(request, authority).await {
+                proxy.report_error(&target, e).await;
             }
         });
-
-        Ok(Response::new(Body::empty()))
-    } else {
-        tracing::warn!("CONNECT host is not socket addr: {:?}", req.uri());
-        Ok((
-            StatusCode::BAD_REQUEST,
-            "CONNECT must be to a socket address",
-        )
-            .into_response())
+        Response::new(Empty::new().map_err(|never| match never {}).boxed_unsync())
     }
-}
 
-async fn tunnel(
-    upgraded: Upgraded,
-    addr: String,
-    event_tx: mpsc::Sender<ProxyEvent>,
-) -> std::io::Result<()> {
-    let mut server = TcpStream::connect(addr.clone()).await?;
-    let mut upgraded = TokioIo::new(upgraded);
+    async fn run_tunnel(
+        &self,
+        request: Request<Incoming>,
+        authority: Authority,
+    ) -> Result<(), BoxError> {
+        let client = TokioIo::new(hyper::upgrade::on(request).await?);
+        match &self.ca {
+            Some(ca) => mitm::intercept_tunnel(client, authority, ca, self.forwarder.clone()).await,
+            None => self.pass_through(client, authority.to_string()).await,
+        }
+    }
 
-    let (from_client, from_server) =
-        tokio::io::copy_bidirectional(&mut upgraded, &mut server).await?;
-
-    tracing::debug!(
-        "client wrote {} bytes and received {} bytes",
-        from_client,
-        from_server
-    );
-
-    let _ = event_tx
-        .send(ProxyEvent::Tunnel {
+    async fn pass_through(
+        &self,
+        mut client: TokioIo<Upgraded>,
+        addr: String,
+    ) -> Result<(), BoxError> {
+        let mut server = TcpStream::connect(&addr).await?;
+        let (from_client, from_server) =
+            tokio::io::copy_bidirectional(&mut client, &mut server).await?;
+        self.emit(ProxyEvent::Tunnel {
             addr,
             from_client,
             from_server,
         })
         .await;
+        Ok(())
+    }
 
-    Ok(())
-}
+    async fn report_error(&self, context: &str, error: BoxError) {
+        tracing::warn!("{context}: {error}");
+        self.emit(ProxyEvent::ConnectionError(format!("{context}: {error}")))
+            .await;
+    }
 
-static MITM_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-fn next_mitm_id() -> String {
-    MITM_COUNTER
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        .to_string()
-}
-
-async fn mitm_tunnel(
-    upgraded: Upgraded,
-    addr: String,
-    event_tx: mpsc::Sender<ProxyEvent>,
-) -> std::io::Result<()> {
-    let id = next_mitm_id();
-
-    let client_io = TokioIo::new(upgraded);
-
-    match crate::mitm::mitm_handler(client_io, &addr, &id, event_tx.clone()).await {
-        Ok(_) => Ok(()),
-        Err(e) => Err(std::io::Error::new(std::io::ErrorKind::Other, e)),
+    async fn emit(&self, event: ProxyEvent) {
+        let _ = self.events.send(event).await;
     }
 }
 

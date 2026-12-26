@@ -7,7 +7,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::proxy::ProxyEvent;
@@ -36,7 +36,11 @@ pub async fn bridge(mut proxy_rx: mpsc::Receiver<ProxyEvent>, cdp_tx: broadcast:
 
     while let Some(ev) = proxy_rx.recv().await {
         let msg = match ev {
-            ProxyEvent::RequestReceived { method, uri, headers } => {
+            ProxyEvent::RequestReceived {
+                method,
+                uri,
+                headers,
+            } => {
                 let id = next_id();
                 let ts = now();
                 let url = if method == "CONNECT" {
@@ -71,13 +75,17 @@ pub async fn bridge(mut proxy_rx: mpsc::Receiver<ProxyEvent>, cdp_tx: broadcast:
                 )
             }
 
-            ProxyEvent::Tunnel { addr, from_client, from_server } => {
+            ProxyEvent::Tunnel {
+                addr,
+                from_client,
+                from_server,
+            } => {
                 let ts = now();
                 let id = match pending.get_mut(&addr).and_then(|q| q.pop_front()) {
                     Some(id) => id,
                     None => continue,
                 };
-                if pending.get(&addr).map_or(false, |q| q.is_empty()) {
+                if pending.get(&addr).is_some_and(|q| q.is_empty()) {
                     pending.remove(&addr);
                 }
                 emit(
@@ -90,7 +98,12 @@ pub async fn bridge(mut proxy_rx: mpsc::Receiver<ProxyEvent>, cdp_tx: broadcast:
                 )
             }
 
-            ProxyEvent::MitmRequest { id, method, url, headers } => {
+            ProxyEvent::MitmRequest {
+                id,
+                method,
+                url,
+                headers,
+            } => {
                 let ts = now();
                 let cdp_headers: Value = headers
                     .into_iter()
@@ -118,8 +131,12 @@ pub async fn bridge(mut proxy_rx: mpsc::Receiver<ProxyEvent>, cdp_tx: broadcast:
                 )
             }
 
-            ProxyEvent::MitmResponse { id, status, status_text, headers, body_size } => {
-                let ts = now();
+            ProxyEvent::MitmResponse {
+                id,
+                status,
+                status_text,
+                headers,
+            } => {
                 let cdp_headers: Value = headers
                     .clone()
                     .into_iter()
@@ -127,12 +144,12 @@ pub async fn bridge(mut proxy_rx: mpsc::Receiver<ProxyEvent>, cdp_tx: broadcast:
                     .collect::<serde_json::Map<_, _>>()
                     .into();
 
-                let response_event = emit(
+                emit(
                     "Network.responseReceived",
                     json!({
                         "requestId": id,
                         "loaderId": id,
-                        "timestamp": ts,
+                        "timestamp": now(),
                         "frameId": id,
                         "type": "Other",
                         "response": {
@@ -144,9 +161,11 @@ pub async fn bridge(mut proxy_rx: mpsc::Receiver<ProxyEvent>, cdp_tx: broadcast:
                             "protocol": "http/1.1",
                         },
                     }),
-                );
-                let _ = cdp_tx.send(response_event);
+                )
+            }
 
+            ProxyEvent::MitmFinished { id, body_size } => {
+                let ts = now();
                 if body_size > 0 {
                     let data_event = emit(
                         "Network.dataReceived",
@@ -169,6 +188,17 @@ pub async fn bridge(mut proxy_rx: mpsc::Receiver<ProxyEvent>, cdp_tx: broadcast:
                     }),
                 )
             }
+
+            ProxyEvent::RequestFailed { id, error } => emit(
+                "Network.loadingFailed",
+                json!({
+                    "requestId": id,
+                    "timestamp": now(),
+                    "type": "Other",
+                    "errorText": error,
+                    "canceled": false,
+                }),
+            ),
 
             _ => continue,
         };
@@ -211,7 +241,10 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0]["method"], "Network.requestWillBeSent");
         assert_eq!(out[0]["params"]["request"]["method"], "CONNECT");
-        assert_eq!(out[0]["params"]["request"]["url"], "https://api.example.com:443/");
+        assert_eq!(
+            out[0]["params"]["request"]["url"],
+            "https://api.example.com:443/"
+        );
     }
 
     #[tokio::test]
@@ -266,7 +299,10 @@ mod tests {
 
         let id_first = out[0]["params"]["requestId"].as_str().unwrap();
         let id_second = out[1]["params"]["requestId"].as_str().unwrap();
-        assert_ne!(id_first, id_second, "each CONNECT must get its own request ID");
+        assert_ne!(
+            id_first, id_second,
+            "each CONNECT must get its own request ID"
+        );
 
         assert_eq!(out[2]["params"]["requestId"], id_first);
         assert_eq!(out[2]["params"]["encodedDataLength"], 30);
@@ -309,8 +345,14 @@ mod tests {
             headers,
         }];
         let out = run(events).await;
-        assert_eq!(out[0]["params"]["request"]["headers"]["authorization"], "Bearer tok");
-        assert_eq!(out[0]["params"]["request"]["headers"]["content-type"], "application/json");
+        assert_eq!(
+            out[0]["params"]["request"]["headers"]["authorization"],
+            "Bearer tok"
+        );
+        assert_eq!(
+            out[0]["params"]["request"]["headers"]["content-type"],
+            "application/json"
+        );
     }
 
     #[tokio::test]
@@ -328,18 +370,26 @@ mod tests {
         assert_eq!(out[0]["method"], "Network.requestWillBeSent");
         assert_eq!(out[0]["params"]["requestId"], "mitm-1");
         assert_eq!(out[0]["params"]["request"]["method"], "GET");
-        assert_eq!(out[0]["params"]["request"]["url"], "https://api.example.com/v1/users");
+        assert_eq!(
+            out[0]["params"]["request"]["url"],
+            "https://api.example.com/v1/users"
+        );
     }
 
     #[tokio::test]
     async fn mitm_response_emits_three_events() {
-        let events = vec![ProxyEvent::MitmResponse {
-            id: "mitm-1".into(),
-            status: 200,
-            status_text: "OK".into(),
-            headers: HashMap::from([("content-type".into(), "application/json".into())]),
-            body_size: 1024,
-        }];
+        let events = vec![
+            ProxyEvent::MitmResponse {
+                id: "mitm-1".into(),
+                status: 200,
+                status_text: "OK".into(),
+                headers: HashMap::from([("content-type".into(), "application/json".into())]),
+            },
+            ProxyEvent::MitmFinished {
+                id: "mitm-1".into(),
+                body_size: 1024,
+            },
+        ];
         let out = run(events).await;
         assert_eq!(out.len(), 3);
 
@@ -356,17 +406,35 @@ mod tests {
 
     #[tokio::test]
     async fn mitm_response_no_body_skips_data_received() {
-        let events = vec![ProxyEvent::MitmResponse {
-            id: "mitm-1".into(),
-            status: 204,
-            status_text: "No Content".into(),
-            headers: HashMap::new(),
-            body_size: 0,
-        }];
+        let events = vec![
+            ProxyEvent::MitmResponse {
+                id: "mitm-1".into(),
+                status: 204,
+                status_text: "No Content".into(),
+                headers: HashMap::new(),
+            },
+            ProxyEvent::MitmFinished {
+                id: "mitm-1".into(),
+                body_size: 0,
+            },
+        ];
         let out = run(events).await;
         assert_eq!(out.len(), 2);
 
         assert_eq!(out[0]["method"], "Network.responseReceived");
         assert_eq!(out[1]["method"], "Network.loadingFinished");
+    }
+
+    #[tokio::test]
+    async fn failed_request_emits_loading_failed() {
+        let out = run(vec![ProxyEvent::RequestFailed {
+            id: "mitm-1".into(),
+            error: "connection refused".into(),
+        }])
+        .await;
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["method"], "Network.loadingFailed");
+        assert_eq!(out[0]["params"]["requestId"], "mitm-1");
+        assert_eq!(out[0]["params"]["errorText"], "connection refused");
     }
 }

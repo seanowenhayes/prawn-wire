@@ -7,14 +7,13 @@ use std::net::SocketAddr;
 use futures_util::{SinkExt, StreamExt};
 use prawn_wire::{
     cdp::{self},
-    cdp_server,
-    proxy,
+    cdp_server, proxy,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
-use tokio::time::{timeout, Duration};
+use tokio::time::{Duration, timeout};
 use tokio_tungstenite::tungstenite::Message;
 
 async fn read_http_response_prefix(stream: &mut tokio::net::TcpStream) -> String {
@@ -63,7 +62,7 @@ async fn connect_emits_network_events_over_cdp() {
     let proxy_addr: SocketAddr = proxy_listener.local_addr().unwrap();
     let (proxy_tx, proxy_rx) = tokio::sync::mpsc::channel::<proxy::ProxyEvent>(256);
     let proxy_handle = tokio::spawn(async move {
-        proxy::serve_on_listener(proxy_listener, proxy_tx).await;
+        let _ = proxy::Proxy::new(proxy_tx).serve(proxy_listener).await;
     });
 
     // CDP websocket server.
@@ -167,10 +166,12 @@ async fn connect_emits_network_events_over_cdp() {
                         }
 
                         seen_methods.insert(method.to_string());
-                        if let Some(sid) = v.get("sessionId").and_then(|s| s.as_str()) {
-                            if sid == "1" && (method == "Network.requestWillBeSent" || method == "Network.loadingFinished") {
-                                saw_session_scoped_events = true;
-                            }
+                        if let Some(sid) = v.get("sessionId").and_then(|s| s.as_str())
+                            && sid == "1"
+                            && (method == "Network.requestWillBeSent"
+                                || method == "Network.loadingFinished")
+                        {
+                            saw_session_scoped_events = true;
                         }
                         if seen_methods.contains("Network.requestWillBeSent")
                             && seen_methods.contains("Network.loadingFinished")
@@ -205,4 +206,3 @@ async fn connect_emits_network_events_over_cdp() {
     cdp_handle.abort();
     proxy_handle.abort();
 }
-

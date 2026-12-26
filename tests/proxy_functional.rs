@@ -1,6 +1,6 @@
 //! Functional tests: real TCP to the proxy listener (ephemeral port, no env).
 
-use prawn_wire::proxy::{self, ProxyEvent};
+use prawn_wire::proxy::{Proxy, ProxyEvent};
 use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -25,7 +25,10 @@ async fn read_http_response_prefix(stream: &mut TcpStream) -> String {
 async fn get_root_returns_hello() {
     let (tx, mut rx) = mpsc::channel::<ProxyEvent>(256);
     let bind = SocketAddr::from(([127, 0, 0, 1], 0));
-    let handle = tokio::spawn(async move { proxy::serve_listener(bind, tx).await });
+    let handle = tokio::spawn(async move {
+        let listener = TcpListener::bind(bind).await.unwrap();
+        Proxy::new(tx).serve(listener).await
+    });
 
     let addr = match rx.recv().await {
         Some(ProxyEvent::Started(a)) => a,
@@ -34,9 +37,7 @@ async fn get_root_returns_hello() {
 
     let mut stream = TcpStream::connect(addr).await.unwrap();
     stream
-        .write_all(
-            b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .await
         .unwrap();
 
@@ -76,7 +77,10 @@ async fn connect_tunnels_to_tcp_echo() {
 
     let (tx, mut rx) = mpsc::channel::<ProxyEvent>(256);
     let bind = SocketAddr::from(([127, 0, 0, 1], 0));
-    let handle = tokio::spawn(async move { proxy::serve_listener(bind, tx).await });
+    let handle = tokio::spawn(async move {
+        let listener = TcpListener::bind(bind).await.unwrap();
+        Proxy::new(tx).serve(listener).await
+    });
 
     let proxy_addr = match rx.recv().await {
         Some(ProxyEvent::Started(a)) => a,

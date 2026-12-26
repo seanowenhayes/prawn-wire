@@ -1,50 +1,69 @@
+pub mod ca;
 pub mod cdp;
 pub mod cdp_server;
+pub mod forward;
 pub mod mitm;
 pub mod proxy;
 
-use once_cell::sync::Lazy;
-use tokio::sync::{broadcast, Mutex};
+use std::{env, path::PathBuf};
 
-static STARTED: Lazy<Mutex<bool>> = Lazy::new(|| Mutex::new(false));
+use tokio::{
+    net::TcpListener,
+    sync::{broadcast, mpsc},
+};
 
-/// Start the MITM proxy and the CDP target server.
+use crate::{ca::CertificateAuthority, proxy::Proxy};
+
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Start the proxy and the DevTools server, configured from the environment.
 ///
-/// Blocks until the proxy listener exits. Returns an error if already running.
-pub async fn start() -> Result<(), String> {
-    let mut guard = STARTED.lock().await;
-    if *guard {
-        return Err("already running".into());
-    }
-    *guard = true;
-    drop(guard);
+/// Runs until the proxy stops, and returns an error if either port is taken.
+pub async fn start() -> Result<(), BoxError> {
+    let (proxy_tx, proxy_rx) = mpsc::channel(256);
+    let (cdp_tx, _) = broadcast::channel(256);
 
-    let (proxy_tx, proxy_rx) = tokio::sync::mpsc::channel::<proxy::ProxyEvent>(256);
-    let (cdp_tx, _) = broadcast::channel::<String>(256);
-
-    if std::env::var("MITM_MODE")
-        .map(|v| v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-    {
-        let ca_path = "dev-proxy-ca.pem";
-        if let Err(e) = mitm::export_ca_cert(ca_path) {
-            eprintln!("Failed to export CA cert: {e}");
-        } else {
-            eprintln!("CA certificate written to {ca_path}");
-            eprintln!("Import this into your browser to trust intercepted connections.");
-        }
+    let mut proxy = Proxy::new(proxy_tx);
+    if env::var("MITM_MODE").is_ok_and(|v| v.eq_ignore_ascii_case("true")) {
+        let dir = data_dir()?;
+        proxy = proxy.intercepting(CertificateAuthority::load_or_create(&dir)?);
+        println!(
+            "Decrypting HTTPS. Clients must trust {}",
+            CertificateAuthority::cert_path(&dir).display()
+        );
     }
 
-    // Convert proxy events -> CDP Network JSON and broadcast to DevTools clients.
+    let proxy_listener = bind("PROXY_SERVER_PORT", 3003).await?;
+    let cdp_listener = bind("CDP_SERVER_PORT", 9222).await?;
+    println!("Proxy:    http://{}", proxy_listener.local_addr()?);
+    println!(
+        "DevTools: open chrome://inspect, click Configure and add {}",
+        cdp_listener.local_addr()?
+    );
+
     tokio::spawn(cdp::bridge(proxy_rx, cdp_tx.clone()));
-
-    // CDP target server (chrome://inspect connects here).
-    let cdp_port: u16 = std::env::var("CDP_SERVER_PORT")
-        .unwrap_or_else(|_| "9222".to_string())
-        .parse()
-        .unwrap_or(9222);
-    tokio::spawn(cdp_server::start(cdp_port, cdp_tx));
-
-    proxy::main(proxy_tx).await;
+    tokio::spawn(cdp_server::serve(cdp_listener, cdp_tx));
+    proxy.serve(proxy_listener).await?;
     Ok(())
+}
+
+async fn bind(variable: &str, default: u16) -> Result<TcpListener, BoxError> {
+    let port = match env::var(variable) {
+        Ok(value) => value
+            .parse()
+            .map_err(|_| format!("{variable} is not a port number: {value}"))?,
+        Err(_) => default,
+    };
+    TcpListener::bind(("127.0.0.1", port))
+        .await
+        .map_err(|e| format!("cannot listen on port {port} ({variable}): {e}").into())
+}
+
+/// `PRAWN_WIRE_DIR`, or `~/.prawn-wire`.
+fn data_dir() -> Result<PathBuf, BoxError> {
+    if let Some(dir) = env::var_os("PRAWN_WIRE_DIR") {
+        return Ok(dir.into());
+    }
+    let home = env::home_dir().ok_or("no home directory: set PRAWN_WIRE_DIR")?;
+    Ok(home.join(".prawn-wire"))
 }
