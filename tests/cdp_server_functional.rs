@@ -41,7 +41,7 @@ async fn json_and_version_endpoints() {
     let arr = targets.as_array().unwrap();
     assert_eq!(arr.len(), 1);
     assert_eq!(arr[0]["id"], TARGET_ID);
-    assert_eq!(arr[0]["title"], "dev-proxy");
+    assert_eq!(arr[0]["title"], "prawn-wire");
     let ws_url = arr[0]["webSocketDebuggerUrl"].as_str().unwrap();
     assert!(ws_url.contains(&format!("/devtools/page/{TARGET_ID}")));
 

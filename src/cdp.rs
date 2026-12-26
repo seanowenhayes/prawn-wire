@@ -29,6 +29,14 @@ fn emit(method: &str, params: Value) -> String {
     serde_json::to_string(&json!({ "method": method, "params": params })).unwrap()
 }
 
+/// The content type without parameters such as `charset`.
+fn mime_type(headers: &HashMap<String, String>) -> &str {
+    headers
+        .get("content-type")
+        .and_then(|value| value.split(';').next())
+        .map_or("application/octet-stream", str::trim)
+}
+
 /// Reads `ProxyEvent`s and forwards them as CDP Network JSON to `cdp_tx`.
 /// Runs until the proxy channel closes.
 pub async fn bridge(mut proxy_rx: mpsc::Receiver<ProxyEvent>, cdp_tx: broadcast::Sender<String>) {
@@ -157,7 +165,7 @@ pub async fn bridge(mut proxy_rx: mpsc::Receiver<ProxyEvent>, cdp_tx: broadcast:
                             "status": status,
                             "statusText": status_text,
                             "headers": cdp_headers,
-                            "mimeType": headers.get("content-type").cloned().unwrap_or_else(|| "application/octet-stream".into()),
+                            "mimeType": mime_type(&headers),
                             "protocol": "http/1.1",
                         },
                     }),
@@ -383,7 +391,10 @@ mod tests {
                 id: "mitm-1".into(),
                 status: 200,
                 status_text: "OK".into(),
-                headers: HashMap::from([("content-type".into(), "application/json".into())]),
+                headers: HashMap::from([(
+                    "content-type".into(),
+                    "application/json; charset=utf-8".into(),
+                )]),
             },
             ProxyEvent::MitmFinished {
                 id: "mitm-1".into(),
@@ -396,6 +407,7 @@ mod tests {
         assert_eq!(out[0]["method"], "Network.responseReceived");
         assert_eq!(out[0]["params"]["response"]["status"], 200);
         assert_eq!(out[0]["params"]["response"]["statusText"], "OK");
+        assert_eq!(out[0]["params"]["response"]["mimeType"], "application/json");
 
         assert_eq!(out[1]["method"], "Network.dataReceived");
         assert_eq!(out[1]["params"]["dataLength"], 1024);

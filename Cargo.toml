@@ -2,6 +2,10 @@
 name = "prawn-wire"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
+description = "Inspect HTTP and HTTPS traffic from any app in Chrome DevTools"
+license = "MIT"
+repository = "https://github.com/seanowenhayes/prawn-wire"
 
 [dependencies]
 axum = { version = "0.8.8", features = ["ws"] }

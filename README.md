@@ -2,6 +2,8 @@
 
 A fast, headless Rust MITM (man-in-the-middle) proxy for inspecting HTTP/HTTPS traffic. Designed for developers who want to observe what a BFF (Backend for Frontend) or any HTTP client is actually sending — without a custom UI. Traffic is surfaced directly in browser DevTools via the Chrome DevTools Protocol (CDP).
 
+![Requests from curl, including a failed one, in the Chrome DevTools Network tab](docs/network.png)
+
 ## Goal
 
 Intercept and inspect outbound HTTP/HTTPS requests from a local service. Instead of building a bespoke UI, the proxy speaks CDP so you can use the browser's built-in **Network tab** — filterable, searchable, HAR-exportable, already familiar.
@@ -117,3 +119,7 @@ The proxy emits structured events via a tokio channel as it runs:
 
 The `CONNECT` handling started from the
 [axum http-proxy example](https://github.com/tokio-rs/axum/tree/main/examples/http-proxy).
+
+## Licence
+
+[MIT](LICENSE)

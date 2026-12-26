@@ -21,7 +21,7 @@ use std::collections::VecDeque;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 
-pub const TARGET_ID: &str = "dev-proxy-1";
+pub const TARGET_ID: &str = "prawn-wire-1";
 
 /// Cap buffered Network events before `Network.enable` so memory stays bounded if DevTools
 /// connects late.
@@ -53,9 +53,9 @@ async fn targets(State(s): State<Shared>) -> impl IntoResponse {
             format!("https://chrome-devtools-frontend.appspot.com/serve_file/@20230216/devtools.html?ws=127.0.0.1:{}/devtools/page/{}", s.port, TARGET_ID),
         "faviconUrl": "https://www.google.com/favicon.ico",
         "id": TARGET_ID,
-        "title": "dev-proxy",
+        "title": "prawn-wire",
         "type": "page",
-        "url": "http://dev-proxy/",
+        "url": "http://prawn-wire/",
         "webSocketDebuggerUrl":
             format!("ws://127.0.0.1:{}/devtools/page/{}", s.port, TARGET_ID),
     }]))
@@ -64,7 +64,7 @@ async fn targets(State(s): State<Shared>) -> impl IntoResponse {
 async fn version(State(s): State<Shared>) -> impl IntoResponse {
     Json(json!({
         "attached": false,
-        "Browser": "dev-proxy/1.0",
+        "Browser": "prawn-wire/1.0",
         "Protocol-Version": "1.3",
         "webSocketDebuggerUrl":
             format!("ws://127.0.0.1:{}/devtools/page/{}", s.port, TARGET_ID),
@@ -88,9 +88,9 @@ fn build_cdp_command_reply(cmd: &Value) -> (Value, bool) {
     let result = match method {
         Some("Browser.getVersion") => json!({
             "protocolVersion": "1.3",
-            "product": "dev-proxy",
+            "product": "prawn-wire",
             "revision": "1",
-            "userAgent": "dev-proxy/1.0",
+            "userAgent": "prawn-wire/1.0",
             "jsVersion": "1.0"
         }),
         Some("Target.attachToTarget") => json!({
